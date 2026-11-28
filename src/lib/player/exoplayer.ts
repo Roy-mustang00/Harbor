@@ -10,17 +10,20 @@ import {
 /**
  * The TS side of Harbor's native Android player. The Kotlin half lives in
  * the tauri-plugin-harbor-exoplayer crate (android/): a Media3 ExoPlayer
- * rendering into a PlayerView inserted behind the transparent WebView,
- * exposed as `window.HarborExo`. The transport deliberately mirrors the
- * desktop mpv pattern — direct bridge-object calls (string in, string out)
- * for commands and a global event function for state — because playback
- * commands are high-frequency and should not pay invoke round-trips.
- * This module is a fourth implementation of the PlayerBridge interface in
- * bridge.ts, next to mpv.ts, external-mpv.ts and html5.
+ * in HarborPlayerActivity — a dedicated full-screen activity whose only
+ * content is a PlayerView, so the video surface owns its window (build
+ * #26, the Nuvio pattern; the stage-1 PlayerView inserted behind the
+ * WebView was painted over by the app page). This module is the launch
+ * and state channel across that activity boundary: `window.HarborExo`
+ * bridge-object calls (string in, string out) for commands and a global
+ * event function for state, mirroring the desktop mpv transport because
+ * playback commands are high-frequency and should not pay invoke
+ * round-trips. This module is a fourth implementation of the
+ * PlayerBridge interface in bridge.ts, next to mpv.ts, external-mpv.ts
+ * and html5.
  *
- * Stage 1: the bridge skeleton. Track enumeration/selection and sidecar
- * subtitle management are stage 3 (the snapshot's track lists stay empty
- * until then); PiP is stage 4.
+ * Track enumeration/selection and sidecar subtitle management are stage
+ * 3 (the snapshot's track lists stay empty until then); PiP is stage 4.
  */
 
 type HarborExoNative = {
@@ -66,7 +69,8 @@ type ExoEventJson =
   | { type: "state"; snapshot: ExoSnapshotJson }
   | { type: "tracks"; audio?: TrackInfo[]; subtitles?: TrackInfo[] }
   | { type: "error"; code?: string | null; message?: string | null }
-  | { type: "ended" };
+  | { type: "ended" }
+  | { type: "closed"; positionSec?: number; durationSec?: number };
 
 export type ExoProbe = { available: boolean; error?: string };
 
@@ -125,9 +129,25 @@ export function probeExoPlayer(): ExoProbe {
   }
 }
 
-export function createExoPlayerBridge(): PlayerBridge {
+/**
+ * The PlayerBridge the native player exposes, plus the one signal the
+ * shared interface has no shape for: the player activity closing.
+ */
+export type ExoPlayerBridge = PlayerBridge & {
+  /**
+   * Subscribe to HarborPlayerActivity closing (user back, bridge stop(),
+   * or a finish the native side initiates). Fires once with the final
+   * playback position in seconds — the value resume persistence needs.
+   * Suppressed when the session ended on an error snapshot: the caller
+   * keeps its error/fallback surface in charge instead of closing.
+   */
+  onClosed: (cb: (finalPositionSec: number) => void) => () => void;
+};
+
+export function createExoPlayerBridge(): ExoPlayerBridge {
   let snap: PlayerSnapshot = initialPlayerSnapshot();
   const listeners = new Set<(s: PlayerSnapshot) => void>();
+  const closedListeners = new Set<(finalPositionSec: number) => void>();
   let destroyed = false;
 
   const emit = () => {
@@ -194,6 +214,21 @@ export function createExoPlayerBridge(): PlayerBridge {
         snap = { ...snap, status: "ended" };
         emit();
       }
+    } else if (ev.type === "closed") {
+      // The player activity is gone. Its final position lands in the
+      // snapshot first (it is the resume value); then, unless the session
+      // died on an error — the caller's fallback surface owns that case —
+      // the close propagates so the player UI can unmount.
+      const positionSec = ev.positionSec ?? snap.positionSec;
+      snap = {
+        ...snap,
+        positionSec,
+        durationSec: ev.durationSec ?? snap.durationSec,
+      };
+      emit();
+      if (snap.status !== "error") {
+        closedListeners.forEach((cb) => cb(positionSec));
+      }
     }
     // "tracks" events arrive with stage 3; until then the snapshot's track
     // lists stay empty and the track setters below are honest no-ops.
@@ -203,8 +238,8 @@ export function createExoPlayerBridge(): PlayerBridge {
 
   return {
     attach() {
-      // Nothing to mount in the DOM: the video surface is the native
-      // PlayerView behind the WebView. Pull a fresh snapshot so a UI that
+      // Nothing to mount in the DOM: the video surface is the player
+      // activity's own window. Pull a fresh snapshot so a UI that
       // attaches mid-playback starts from the truth.
       const x = nativeBridge();
       if (!x) return;
@@ -216,8 +251,9 @@ export function createExoPlayerBridge(): PlayerBridge {
       }
     },
     detach() {
-      // Leaving the player screen stops the native player: the bridge is
-      // its single owner, and audio must not outlive the overlay.
+      // Leaving the player screen finishes the player activity: the
+      // bridge is its single owner, and audio must not outlive the
+      // overlay.
       call((x) => x.stop());
     },
     async load(src: PlayerSource) {
@@ -250,6 +286,7 @@ export function createExoPlayerBridge(): PlayerBridge {
       emit();
       const payload = {
         url: src.url,
+        title: src.title ?? "",
         startSec: src.startAtSec ?? 0,
         speed: 1,
         startPaused: src.startPaused === true,
@@ -322,8 +359,8 @@ export function createExoPlayerBridge(): PlayerBridge {
     // PiP is stage 4 (it needs a manifest patch on the generated app).
     async requestPiP() {},
     async exitPiP() {},
-    // The native player is fullscreen by construction (the overlay is the
-    // screen, and load locks sensor-landscape), so these are no-ops.
+    // The native player is a dedicated full-screen activity (immersive,
+    // sensor-landscape while it is up), so these are no-ops.
     async requestFullscreen() {},
     async exitFullscreen() {},
     capabilities(): PlayerCapabilities {
@@ -343,10 +380,17 @@ export function createExoPlayerBridge(): PlayerBridge {
         listeners.delete(l);
       };
     },
+    onClosed(cb) {
+      closedListeners.add(cb);
+      return () => {
+        closedListeners.delete(cb);
+      };
+    },
     destroy() {
       call((x) => x.stop());
       destroyed = true;
       listeners.clear();
+      closedListeners.clear();
       if (typeof window !== "undefined" && window.__HARBOR_EXO_EVENT__ === onEvent) {
         delete window.__HARBOR_EXO_EVENT__;
       }
