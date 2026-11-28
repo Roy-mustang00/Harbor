@@ -7,7 +7,7 @@ import { useAuth } from "@/lib/auth";
 import { useDebridClients } from "@/lib/debrid/registry";
 import { useT } from "@/lib/i18n";
 import { savePlayback } from "@/lib/playback-history";
-import type { PlayerBridge, PlayerSnapshot } from "@/lib/player/bridge";
+import type { PlayerSnapshot } from "@/lib/player/bridge";
 import { createExoPlayerBridge, probeExoPlayer } from "@/lib/player/exoplayer";
 import { useSettings } from "@/lib/settings";
 import { registerStreamProxy, unregisterStreamProxy } from "@/lib/stream-proxy";
@@ -43,8 +43,9 @@ type Playing = { url: string; label: string };
 // overlay. The overlay's engine is the HTML5 <video> element (hls.js for
 // HLS, like the app's own html5 bridge), or — when the user opts in with
 // settings.playerEngine === "exoplayer" — the native Media3 player
-// (tauri-plugin-harbor-exoplayer), which also covers MKV and the other
-// containers the web player cannot decode. What the HTML5 path honestly
+// (tauri-plugin-harbor-exoplayer), which plays in a dedicated full-screen
+// activity and also covers MKV and the other containers the web player
+// cannot decode. What the HTML5 path honestly
 // covers today: direct MP4/HLS and debrid or torrent-engine HTTP URLs in
 // web-playable containers; its format error remains the fallback surface.
 export function LocalPlaySheet({
@@ -235,11 +236,6 @@ export function LocalPlaySheet({
       className="fixed inset-0 z-[65] flex flex-col justify-end"
       role="dialog"
       aria-modal="true"
-      // While the native player is open the sheet must not paint at all:
-      // the video surface sits behind the WebView and shows through only
-      // where no DOM content paints. The overlay itself is portaled to
-      // document.body, so hiding the sheet does not hide it.
-      style={playing && nativeEngine ? { visibility: "hidden" } : undefined}
     >
       <button
         type="button"
@@ -426,14 +422,17 @@ function LocalPlayerOverlay({
   return <Html5PlayerOverlay title={title} subtitle={subtitle} url={url} onClose={onClose} />;
 }
 
-// The native (Media3) branch of the phone player, stage 1. The Kotlin
-// bridge renders into a PlayerView behind the transparent WebView, so this
-// overlay is only chrome: a title bar, tap-to-pause, a buffering spinner
-// and the error/fallback surface. The full web control layer is stage 2;
-// until then the PlayerView's own controller stays enabled natively as a
-// stopgap for seeking. If the native bridge is missing or the stream
-// errors, the surface offers the web player as a one-tap fallback instead
-// of a dead end.
+// The native (Media3) branch of the phone player. Playback itself lives
+// in HarborPlayerActivity — a dedicated full-screen activity inside the
+// plugin (build #26, the Nuvio pattern) whose PlayerView owns its window —
+// because the stage-1 shape, a PlayerView behind the WebView in this
+// window, was painted over by the app page on device. This overlay only
+// launches the activity through the bridge, covers the launch gap with a
+// minimal loading state, and owns the error/fallback surface; while the
+// activity is up, its own Media3 controller is the playback UI, and when
+// it closes, the bridge's closed event closes this overlay too. If the
+// native bridge is missing or the stream errors, the surface offers the
+// web player as a one-tap fallback instead of a dead end.
 function NativePlayerOverlay({
   title,
   subtitle,
@@ -446,10 +445,12 @@ function NativePlayerOverlay({
   onClose: () => void;
 }) {
   const t = useT();
-  const bridgeRef = useRef<PlayerBridge | null>(null);
   const [snap, setSnap] = useState<PlayerSnapshot | null>(null);
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const [useWeb, setUseWeb] = useState(false);
+
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
 
   useEffect(() => {
     const probe = probeExoPlayer();
@@ -458,32 +459,22 @@ function NativePlayerOverlay({
       return;
     }
     const bridge = createExoPlayerBridge();
-    bridgeRef.current = bridge;
     const off = bridge.subscribe(setSnap);
+    // The activity owns the screen while it is up; when it closes, this
+    // overlay's job is done. (On a playback error the facade does not
+    // fire this — the error surface below stays in charge.)
+    const offClosed = bridge.onClosed(() => closeRef.current());
     void bridge.load({ url, title });
     return () => {
+      offClosed();
       off();
       bridge.destroy();
-      bridgeRef.current = null;
     };
   }, [url, title]);
 
-  // The Kotlin bridge renders into a PlayerView behind the transparent
-  // WebView, so while the native player is up, the app page under it must
-  // stop painting entirely (index.css: html.harbor-exo-playing #root) or
-  // the detail page's backdrop covers the video; hiding only the sheet is
-  // not enough. The class comes off in cleanup — every unmount path, and
-  // the web-player fallback below — so the app can never be left invisible.
-  useEffect(() => {
-    if (useWeb) return;
-    document.documentElement.classList.add("harbor-exo-playing");
-    return () => {
-      document.documentElement.classList.remove("harbor-exo-playing");
-    };
-  }, [useWeb]);
-
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  // Back for the states this overlay itself shows (the launch gap and the
+  // error surface). While the player activity is up, Android Back belongs
+  // to it and never reaches the WebView.
   useEffect(() => {
     if (!isPhoneBackActive()) return;
     return pushPhoneBack(() => {
@@ -497,72 +488,46 @@ function NativePlayerOverlay({
   }
 
   const errored = unavailable != null || snap?.status === "error";
-  const buffering = !errored && (!snap || snap.status === "loading" || snap.status === "ready" || snap.buffering);
-  const paused = !errored && snap?.status === "paused";
+  if (errored) {
+    return createPortal(
+      <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black px-6">
+        <div className="flex max-w-[300px] flex-col items-center gap-3 text-center">
+          <AlertTriangle size={26} strokeWidth={1.8} className="text-white/70" />
+          <p className="text-[14px] leading-relaxed text-white/85">
+            {unavailable ??
+              snap?.errorMessage ??
+              t("This stream could not be played by the native player.")}
+          </p>
+          <button
+            type="button"
+            onClick={() => setUseWeb(true)}
+            className="rounded-full bg-white px-5 py-2.5 text-[13.5px] font-semibold text-black transition-transform active:scale-95"
+          >
+            {t("Try the web player")}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1 text-[13.5px] font-medium text-white/75 transition-transform active:scale-95"
+          >
+            {t("Back to streams")}
+          </button>
+        </div>
+      </div>,
+      document.body,
+    );
+  }
 
+  // Minimal loading state: the player activity takes over the screen as
+  // soon as it launches, so this only covers the gap — and remains as the
+  // backdrop behind the activity while it plays.
   return createPortal(
-    <div className="fixed inset-0 z-[80] flex flex-col">
-      <div
-        className="flex items-center gap-3 bg-gradient-to-b from-black/70 to-transparent px-4 pb-4"
-        style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 10px)" }}
-      >
-        <div className="flex min-w-0 flex-1 flex-col">
-          <p className="truncate text-[14.5px] font-semibold text-white">{title}</p>
-          {subtitle && <p className="text-[12px] text-white/60">{subtitle}</p>}
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={t("Close")}
-          className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-white/10 text-white transition-transform active:scale-95"
-        >
-          <X size={17} strokeWidth={2.2} />
-        </button>
+    <div className="fixed inset-0 z-[80] flex flex-col items-center justify-center gap-3 bg-black px-6">
+      <Loader2 size={30} strokeWidth={2} className="animate-spin text-white/85" />
+      <div className="flex max-w-[280px] flex-col items-center gap-1">
+        <p className="w-full truncate text-center text-[13.5px] text-white/75">{title}</p>
+        {subtitle && <p className="text-[12px] text-white/50">{subtitle}</p>}
       </div>
-      <button
-        type="button"
-        aria-label={paused ? t("Play") : t("Pause")}
-        onClick={() => {
-          const bridge = bridgeRef.current;
-          if (!bridge || !snap) return;
-          if (snap.status === "paused") void bridge.play();
-          else if (snap.status === "playing") bridge.pause();
-        }}
-        className="relative flex min-h-0 flex-1 items-center justify-center"
-      >
-        {buffering && <Loader2 size={34} strokeWidth={2} className="animate-spin text-white/85" />}
-        {paused && (
-          <span className="grid h-16 w-16 place-items-center rounded-full bg-black/45 text-white">
-            <Play size={26} className="fill-current" strokeWidth={0} />
-          </span>
-        )}
-      </button>
-      {errored && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/60 px-6">
-          <div className="flex max-w-[300px] flex-col items-center gap-3 text-center">
-            <AlertTriangle size={26} strokeWidth={1.8} className="text-white/70" />
-            <p className="text-[14px] leading-relaxed text-white/85">
-              {unavailable ??
-                snap?.errorMessage ??
-                t("This stream could not be played by the native player.")}
-            </p>
-            <button
-              type="button"
-              onClick={() => setUseWeb(true)}
-              className="rounded-full bg-white px-5 py-2.5 text-[13.5px] font-semibold text-black transition-transform active:scale-95"
-            >
-              {t("Try the web player")}
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1 text-[13.5px] font-medium text-white/75 transition-transform active:scale-95"
-            >
-              {t("Back to streams")}
-            </button>
-          </div>
-        </div>
-      )}
     </div>,
     document.body,
   );
