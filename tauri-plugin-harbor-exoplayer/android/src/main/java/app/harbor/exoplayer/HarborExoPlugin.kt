@@ -7,12 +7,13 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Plugin
 
 /**
- * Tauri plugin shell for Harbor's native Android player. All playback work
- * lives in [HarborExoBridge]; this class only attaches the bridge to the
- * WebView when Tauri loads the plugin (the `load` hook runs as the WebView
- * is created, so `window.HarborExo` exists before the web UI can ask for
- * it), and tears the bridge down with the activity so playback cannot
- * outlive the app screen.
+ * Tauri plugin shell for Harbor's native Android player. The bridge
+ * ([HarborExoBridge]) is attached to the WebView when Tauri loads the
+ * plugin (the `load` hook runs as the WebView is created, so
+ * `window.HarborExo` exists before the web UI can ask for it); playback
+ * itself lives in [HarborPlayerActivity], which the bridge launches.
+ * The bridge is torn down with the activity so playback cannot outlive
+ * the app screen.
  */
 @TauriPlugin
 class HarborExoPlugin(private val activity: Activity) : Plugin(activity) {
