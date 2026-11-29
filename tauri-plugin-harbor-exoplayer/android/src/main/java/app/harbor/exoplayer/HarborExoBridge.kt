@@ -114,7 +114,13 @@ class HarborExoBridge(
                 HarborPlayerSession.requestFinish()
             }
             HarborPlayerSession.stash(request)
-            activity.startActivity(HarborPlayerActivity.createIntent(activity, id))
+            HarborPlayerSession.diagMilestone("bridge:launch")
+            try {
+                activity.startActivity(HarborPlayerActivity.createIntent(activity, id))
+            } catch (e: Exception) {
+                HarborPlayerSession.diagCrash("bridge.startActivity", e)
+                throw e
+            }
         }
     }
 
@@ -199,6 +205,20 @@ class HarborExoBridge(
     /** Synchronous snapshot pull (used at attach and after any missed event). */
     @JavascriptInterface
     fun getState(): String = HarborPlayerSession.latestSnapshotJson ?: stateJson
+
+    /**
+     * Build #27 diagnostics: the persisted player report (crash trace +
+     * milestone trail) that survives process death, or "" when empty.
+     */
+    @JavascriptInterface
+    fun getDiagReport(): String = HarborPlayerSession.diagReport()
+
+    /** Drop the persisted diagnostics report (the sheet's Clear button). */
+    @JavascriptInterface
+    fun clearDiagReport(): String {
+        HarborPlayerSession.diagClear()
+        return "ok"
+    }
 
     // ---- Lifecycle (called from the plugin, main thread) -------------------
 
