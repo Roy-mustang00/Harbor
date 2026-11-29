@@ -1,5 +1,6 @@
 package app.harbor.exoplayer
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -14,7 +15,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -56,7 +56,7 @@ import org.json.JSONObject
  * Controls are Media3's built-in controller for now (the stopgap carried
  * over from stage 1); a custom native control layer is a later stage.
  */
-class HarborPlayerActivity : AppCompatActivity() {
+class HarborPlayerActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -115,6 +115,7 @@ class HarborPlayerActivity : AppCompatActivity() {
         override fun onRenderedFirstFrame() {
             firstFrameReady = true
             loadInFlight = false
+            HarborPlayerSession.diagMilestone("activity:first-frame")
             emitState()
         }
 
@@ -134,6 +135,7 @@ class HarborPlayerActivity : AppCompatActivity() {
             loadInFlight = false
             lastError = error.message
             lastErrorCodeName = PlaybackException.getErrorCodeName(error.errorCode)
+            HarborPlayerSession.diagMilestone("activity:playback-error:$lastErrorCodeName")
             val event = JSONObject()
                 .put("type", "error")
                 .put("code", lastErrorCodeName)
@@ -197,16 +199,36 @@ class HarborPlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        HarborPlayerSession.diagMilestone("activity:onCreate")
+        try {
+            onCreateInner()
+        } catch (t: Throwable) {
+            // Build #27 diagnostics: a startup failure must leave a trace
+            // the user can show (build #26 died silently) and must hand
+            // failure handling back to the web layer's error surface.
+            HarborPlayerSession.diagCrash("player-onCreate", t)
+            val event = JSONObject()
+                .put("type", "error")
+                .put("code", "PLAYER_ACTIVITY_CRASH")
+                .put("message", "${t.javaClass.simpleName}: ${t.message}")
+            HarborPlayerSession.emitEvent(event.toString())
+            finish()
+        }
+    }
+
+    private fun onCreateInner() {
         val id = intent.getLongExtra(EXTRA_SESSION_ID, 0L)
         val request = if (id != 0L) HarborPlayerSession.takePending(id) else null
         if (request == null) {
             // Nothing stashed for this launch (or the process was recreated
             // and the in-memory payload is gone): never strand the user on
             // a black screen.
+            HarborPlayerSession.diagMilestone("activity:no-request")
             finish()
             return
         }
         sessionId = id
+        HarborPlayerSession.diagMilestone("activity:request-ok")
 
         window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -222,9 +244,11 @@ class HarborPlayerActivity : AppCompatActivity() {
         view.setBackgroundColor(Color.BLACK)
         playerView = view
         setContentView(view)
+        HarborPlayerSession.diagMilestone("activity:view-set")
 
         HarborPlayerSession.onActivityCreated(id, transport) { finish() }
         buildPlayer(request)
+        HarborPlayerSession.diagMilestone("activity:player-built")
         emitState()
     }
 
@@ -238,6 +262,7 @@ class HarborPlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        HarborPlayerSession.diagMilestone("activity:destroy")
         stopTicker()
         // Capture the final position before releasing: it rides the
         // terminal "closed" event so the web layer can persist resume.
