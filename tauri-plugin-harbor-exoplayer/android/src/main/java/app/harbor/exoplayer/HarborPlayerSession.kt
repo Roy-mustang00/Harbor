@@ -1,5 +1,10 @@
 package app.harbor.exoplayer
 
+import android.content.Context
+import android.content.SharedPreferences
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.util.Date
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -142,4 +147,87 @@ object HarborPlayerSession {
     fun emitEvent(payload: String) {
         eventSink?.invoke(payload)
     }
+
+    // ---- Diagnostics (build #27) ------------------------------------------
+    //
+    // Build #26 exited to the launcher on device the moment playback
+    // started, with no error surface and no crash dialog — the failure
+    // left no trace the user could show. These helpers persist playback
+    // milestones and crash traces to SharedPreferences (synchronous
+    // commit(), so they survive process death); the bridge exposes the
+    // stored report to the web layer, which renders it in the stream
+    // sheet and the player error surface for the user to screenshot.
+    // Every helper swallows its own failures: diagnostics must never
+    // break playback.
+
+    @Volatile
+    private var diagContext: Context? = null
+
+    /** Hand the session an application context for the diagnostics store. */
+    fun installDiag(context: Context) {
+        diagContext = context.applicationContext
+    }
+
+    private fun diagPrefs(): SharedPreferences? = try {
+        diagContext?.getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE)
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Append one timestamped step to the persisted milestone trail. */
+    fun diagMilestone(step: String) {
+        try {
+            val prefs = diagPrefs() ?: return
+            val stamp = android.text.format.DateFormat.format("HH:mm:ss", Date())
+            val prev = prefs.getString(DIAG_KEY_LOG, "") ?: ""
+            val lines = (prev.split("\n").filter { it.isNotEmpty() } + "$stamp $step")
+                .takeLast(DIAG_MAX_LINES)
+            prefs.edit().putString(DIAG_KEY_LOG, lines.joinToString("\n")).commit()
+        } catch (e: Exception) {
+            // Diagnostics must never break playback.
+        }
+    }
+
+    /** Persist a crash trace (class, message, top frames) for the report. */
+    fun diagCrash(where: String, throwable: Throwable) {
+        try {
+            val prefs = diagPrefs()
+            if (prefs != null) {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                val trace = sw.toString().take(DIAG_MAX_TRACE_CHARS)
+                prefs.edit().putString(DIAG_KEY_CRASH, "$where\n$trace").commit()
+            }
+        } catch (e: Exception) {
+            // Diagnostics must never break playback.
+        }
+        diagMilestone("crash:$where:${throwable.javaClass.simpleName}")
+    }
+
+    /** The stored report (crash trace first, then the milestone trail). */
+    fun diagReport(): String {
+        val prefs = diagPrefs() ?: return ""
+        val crash = prefs.getString(DIAG_KEY_CRASH, "") ?: ""
+        val log = prefs.getString(DIAG_KEY_LOG, "") ?: ""
+        if (crash.isEmpty() && log.isEmpty()) return ""
+        return buildString {
+            if (crash.isNotEmpty()) append("CRASH:\n").append(crash).append("\n")
+            if (log.isNotEmpty()) append("STEPS:\n").append(log)
+        }
+    }
+
+    /** Drop the stored report (the web layer's Clear button). */
+    fun diagClear() {
+        try {
+            diagPrefs()?.edit()?.clear()?.commit()
+        } catch (e: Exception) {
+            // Diagnostics must never break playback.
+        }
+    }
+
+    private const val DIAG_PREFS = "harbor_exo_diag"
+    private const val DIAG_KEY_LOG = "log"
+    private const val DIAG_KEY_CRASH = "crash"
+    private const val DIAG_MAX_LINES = 40
+    private const val DIAG_MAX_TRACE_CHARS = 6000
 }
