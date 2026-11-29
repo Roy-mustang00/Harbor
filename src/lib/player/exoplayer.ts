@@ -40,6 +40,8 @@ type HarborExoNative = {
   setResize(mode: string): string;
   setWindowBrightness(value: string): string;
   getState(): string;
+  getDiagReport(): string;
+  clearDiagReport(): string;
 };
 
 declare global {
@@ -126,6 +128,34 @@ export function probeExoPlayer(): ExoProbe {
     return { available: true };
   } catch (e) {
     return { available: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * Build #27 diagnostics: the native side persists player milestones and
+ * crash traces across process death (build #26 exited to the launcher
+ * with no trace). The stream sheet and the player error surface render
+ * this report so the user can screenshot exactly where playback died.
+ * Returns "" when there is no report or the bridge is unavailable.
+ */
+export function readExoDiagReport(): string {
+  const exo = nativeBridge();
+  if (!exo || typeof exo.getDiagReport !== "function") return "";
+  try {
+    return exo.getDiagReport() || "";
+  } catch {
+    return "";
+  }
+}
+
+/** Drop the persisted diagnostics report (the sheet's Clear button). */
+export function clearExoDiagReport(): void {
+  const exo = nativeBridge();
+  if (!exo || typeof exo.clearDiagReport !== "function") return;
+  try {
+    exo.clearDiagReport();
+  } catch {
+    // A bridge that is going away must not take the UI down with it.
   }
 }
 
