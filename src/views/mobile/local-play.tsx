@@ -8,7 +8,12 @@ import { useDebridClients } from "@/lib/debrid/registry";
 import { useT } from "@/lib/i18n";
 import { savePlayback } from "@/lib/playback-history";
 import type { PlayerSnapshot } from "@/lib/player/bridge";
-import { createExoPlayerBridge, probeExoPlayer } from "@/lib/player/exoplayer";
+import {
+  clearExoDiagReport,
+  createExoPlayerBridge,
+  probeExoPlayer,
+  readExoDiagReport,
+} from "@/lib/player/exoplayer";
 import { useSettings } from "@/lib/settings";
 import { registerStreamProxy, unregisterStreamProxy } from "@/lib/stream-proxy";
 import { resolvePlaybackRedirect } from "@/lib/streams/playback-redirect";
@@ -231,6 +236,14 @@ export function LocalPlaySheet({
   // in stage 2; until then every other engine value keeps the HTML5 overlay.
   const nativeEngine = settings.playerEngine === "exoplayer";
 
+  // Build #27 diagnostics: the native player persists its milestones and
+  // any crash trace across process death; when a report exists, show it
+  // here so the user can screenshot exactly where playback died.
+  const [diagReport, setDiagReport] = useState("");
+  useEffect(() => {
+    if (nativeEngine) setDiagReport(readExoDiagReport());
+  }, [nativeEngine]);
+
   const sheet = (
     <div
       className="fixed inset-0 z-[65] flex flex-col justify-end"
@@ -332,6 +345,26 @@ export function LocalPlaySheet({
             "The web player handles MP4 and HLS streams. MKV and some other formats need the native player, coming in a later update.",
           )}
         </p>
+        {diagReport && (
+          <div className="mx-6 mt-2 rounded-xl bg-surface px-3 py-2 ring-1 ring-edge-soft">
+            <p className="text-[11px] font-semibold text-ink-muted">
+              {t("Native player report (last session)")}
+            </p>
+            <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words text-[10.5px] leading-relaxed text-ink-subtle">
+              {diagReport}
+            </pre>
+            <button
+              type="button"
+              onClick={() => {
+                clearExoDiagReport();
+                setDiagReport("");
+              }}
+              className="mt-1 text-[11px] font-medium text-ink-muted underline"
+            >
+              {t("Clear")}
+            </button>
+          </div>
+        )}
       </div>
       {playing && (
         <LocalPlayerOverlay
@@ -448,6 +481,9 @@ function NativePlayerOverlay({
   const [snap, setSnap] = useState<PlayerSnapshot | null>(null);
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const [useWeb, setUseWeb] = useState(false);
+  // The previous session's persisted diagnostics report, if any (build
+  // #27): shown on this error surface so a failure explains itself.
+  const [diag] = useState(() => readExoDiagReport());
 
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -498,6 +534,11 @@ function NativePlayerOverlay({
               snap?.errorMessage ??
               t("This stream could not be played by the native player.")}
           </p>
+          {diag && (
+            <pre className="max-h-44 w-full overflow-auto whitespace-pre-wrap break-words rounded-lg bg-white/10 px-3 py-2 text-left text-[10.5px] leading-relaxed text-white/70">
+              {diag}
+            </pre>
+          )}
           <button
             type="button"
             onClick={() => setUseWeb(true)}
